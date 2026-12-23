@@ -615,7 +615,7 @@ const SUBSCRIPTION_DATA = {
 // 채워져 있어 이 폴백이 쓰일 일은 거의 없지만, DB 초기화·신규 지점 등 예외 상황을 대비해 둔다.
 const BRANCH_MANAGER_BY_NAME = {
   '월배점':'이광환', '경산점':'이광환', '칠성점':'이광환',
-  '포항점':'박귀복', '이동점':'박귀복', '반야월점':'박귀복', '영천점':'박귀복',
+  '포항점':'박귀복', '이동점':'박귀복', '반야월점':'박귀복', '영천점':'박귀복', '울산점':'박귀복',
   '성서점':'배지우', '동구미점':'배지우', '김천점':'배지우', '상주점':'배지우',
   'E/T비산점':'손영길', '만촌점':'손영길', '구미점':'손영길'
 };
@@ -1404,6 +1404,32 @@ function migrateDB(){
       if(stripped) b.name = stripped;
     }
   });
+  // 2026-12: 신규 관리지점 "이마트 울산점"(지점명 '울산점', 담당 관리자 박귀복) 추가.
+  // 지점 목록은 DB.branches 하나로 모든 화면/업로드(재고·목표·지표·경쟁력·취합 등)가 동적으로 읽으므로
+  // 여기서 한 번만 정식 지점으로 등록하면 이후 모든 데이터에 자동 반영된다. id를 고정값으로 두어
+  // 여러 사람이 동시에 접속해도 서로 다른 울산점이 중복 생성되지 않고 병합 시 하나로 합쳐진다.
+  // 매니저 계정(사번/이름)은 목표관리 파일 업로드 시 파일의 사번/이름으로 자동 생성된다.
+  if(!DB.__ulsanBranchAdded){
+    if(!DB.branches) DB.branches = [];
+    let ub = DB.branches.find(b=>b && b.name==='울산점');
+    if(!ub){
+      const uid = 'br_울산점_ul1';
+      ub = {id:uid, name:'울산점', manager:'박귀복'};
+      DB.branches.push(ub);
+      const per = currentGoalsPeriod();
+      if(!DB.goals) DB.goals = {};
+      if(!DB.goals[uid]) DB.goals[uid] = { [per]: {period: per, target:0, allocations:[], subQtyTarget:0, subAmtTarget:0, targetIsEstimated:true} };
+      if(!DB.progress) DB.progress = {};
+      if(!DB.progress[uid]) DB.progress[uid] = {period: periodStr(), entries:[]};
+      if(!DB.attendance) DB.attendance = {};
+      if(!DB.attendance[uid]) DB.attendance[uid] = {date: todayStr(), records:[]};
+      if(!DB.schedule) DB.schedule = {};
+      if(!DB.schedule[uid]) DB.schedule[uid] = {};
+    } else if(!ub.manager){
+      ub.manager = '박귀복';
+    }
+    DB.__ulsanBranchAdded = true;
+  }
   if(!DB.schedule) DB.schedule = {};
   if(!DB.competitiveness) DB.competitiveness = {};
   if(!DB.competitivenessSummary) DB.competitivenessSummary = null;
@@ -8908,12 +8934,25 @@ function metricsOverviewSheetColOffset(ws){
 // 기준...")에서 날짜를 추출한다. 못 찾으면 업로드 시각 기준 D-1(전일)로 대체한다 — 이 일일실적
 // 파일은 항상 "전일까지 집계"이므로 D-1 표기가 기본값으로도 합리적이다.
 function metricsOverviewDateFromFileName(fileName){
-  const m = String(fileName||'').match(/(\d{2,4})년\s*(\d{1,2})월\s*(\d{1,2})일/);
-  if(!m) return null;
-  let year = Number(m[1]);
-  if(year < 100) year += 2000;
-  const month = Number(m[2]), day = Number(m[3]);
-  return `${year}-${String(month).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
+  const s = String(fileName||'');
+  const m = s.match(/(\d{2,4})년\s*(\d{1,2})월\s*(\d{1,2})일/);
+  if(m){
+    let year = Number(m[1]);
+    if(year < 100) year += 2000;
+    const month = Number(m[2]), day = Number(m[3]);
+    return `${year}-${String(month).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
+  }
+  // "26년 10월 가마감 기준"처럼 일(日) 없이 월 마감 파일인 경우: 그 달의 말일 기준으로 보고 해당 월에 저장한다.
+  // (예전에는 날짜를 못 찾아 업로드 시점의 전일로 대체되어, 10월 마감 파일이 11월 데이터로 들어가는 문제가 있었다)
+  const mm = s.match(/(\d{2,4})년\s*(\d{1,2})월\s*(?:가?마감|확정)/);
+  if(mm){
+    let year = Number(mm[1]);
+    if(year < 100) year += 2000;
+    const month = Number(mm[2]);
+    const last = new Date(year, month, 0).getDate();
+    return `${year}-${String(month).padStart(2,'0')}-${String(last).padStart(2,'0')}`;
+  }
+  return null;
 }
 function parseMetricsOverviewWorkbook(wb){
   const sheetFor = matcher => wb.SheetNames.find(matcher);
