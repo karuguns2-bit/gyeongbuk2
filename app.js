@@ -613,6 +613,19 @@ const SUBSCRIPTION_DATA = {
 // 더 이상 SUBSCRIPTION_DATA(7월 스냅샷, historical 데이터라 그대로 보존)에서 유도하지 않고
 // 최신 배정을 직접 명시한다. 실제 운영 중인 지점은 이미 목표파일 업로드로 branch.manager가
 // 채워져 있어 이 폴백이 쓰일 일은 거의 없지만, DB 초기화·신규 지점 등 예외 상황을 대비해 둔다.
+// 2026-12: 이마트 울산점은 담당 관리자가 박귀복으로 확정되었고, 2027-01 데이터부터 박귀복 실적에 반영한다.
+// 그 이전 월(예: 파일상 다른 관리자명으로 올라온 2026-12 이전 데이터)은 관리자별 집계/지표에서 제외하고,
+// 목표·지표 파일의 SR(관리자)명이 달라도 박귀복으로 고정한다.
+const FORCED_BRANCH_MANAGER = { '울산점': { manager:'박귀복', from:'2027-01' } };
+function forcedManagerFor(b){
+  const f = b && FORCED_BRANCH_MANAGER[b.name];
+  return f ? f.manager : null;
+}
+function branchActiveForPeriod(b, period){
+  const f = b && FORCED_BRANCH_MANAGER[b.name];
+  if(!f) return true;
+  return String(period||'') >= f.from;
+}
 const BRANCH_MANAGER_BY_NAME = {
   '월배점':'이광환', '경산점':'이광환', '칠성점':'이광환',
   '포항점':'박귀복', '이동점':'박귀복', '반야월점':'박귀복', '영천점':'박귀복', '울산점':'박귀복',
@@ -3937,7 +3950,8 @@ function goalsManagerSummary(period){
   period = period || currentGoalsPeriod();
   const byManager = {};
   DB.branches.forEach(b=>{
-    const mgr = b.manager || BRANCH_MANAGER_BY_NAME[b.name] || '미지정';
+    if(!branchActiveForPeriod(b, period)) return;
+    const mgr = forcedManagerFor(b) || b.manager || BRANCH_MANAGER_BY_NAME[b.name] || '미지정';
     const g = getGoals(b.id, period);
     const achieved = branchAchieved(b.id, period);
     if(!byManager[mgr]) byManager[mgr] = {manager:mgr, target:0, achieved:0, branchCount:0};
@@ -4148,7 +4162,7 @@ function competManagerSummary(period){
   const comp = data.competitiveness || {};
   const managers = [...new Set(DB.branches.map(b=>b.manager).filter(Boolean))];
   return managers.map(mgr=>{
-    const branchesOfMgr = DB.branches.filter(b=>b.manager===mgr && comp[b.id]);
+    const branchesOfMgr = DB.branches.filter(b=>b.manager===mgr && comp[b.id] && branchActiveForPeriod(b, period));
     const lgWon = branchesOfMgr.reduce((sum,b)=>sum+(comp[b.id].lgWon||0),0);
     const ssWon = branchesOfMgr.reduce((sum,b)=>sum+(comp[b.id].ssWon||0),0);
     const msPct = (lgWon+ssWon)>0 ? Math.round(lgWon/(lgWon+ssWon)*1000)/10 : 0;
@@ -7392,7 +7406,7 @@ function applyGoalsFileUpload(parsed){
   // 지점→관리자를 매칭할 때 쓰인다(파일에 SR이 명시돼 있으므로 이게 가장 정확한 최신 출처).
   Object.entries(parsed.branchManagers||{}).forEach(([bid, mgr])=>{
     const branch = DB.branches.find(b=>b.id===bid);
-    if(branch && mgr) branch.manager = mgr;
+    if(branch && mgr) branch.manager = forcedManagerFor(branch) || mgr;
   });
 
   // 구독 실적은 "이번 파일이 곧 이번 달 최신 값"이므로(별도 사번 없이 이름으로만 매칭되는 표라
@@ -9010,23 +9024,25 @@ function handleMetricsOverviewFile(evt){
       const norm = s => String(s||'').replace(/^\(신\)\s*이마트\s*/,'').replace(/\s+/g,'').trim();
       const branchByNorm = {};
       DB.branches.forEach(b=>{ branchByNorm[norm(b.name)] = b; });
-      const matchedRows = [];
-      const unmatchedNames = [];
-      parsed.rows.forEach(r=>{
-        const b = branchByNorm[r.normName];
-        if(b) matchedRows.push({ branchId:b.id, branchName:b.name, manager:r.manager, m:r.m });
-        else unmatchedNames.push(r.branchNameRaw);
-      });
-      if(matchedRows.length===0){
-        showUploadResult('metricsOverviewUploadMsg', false, '일치하는 지점을 찾지 못했습니다. Gross(CC포함)/구독/고수익 시트의 지점명이 이 사이트에 등록된 지점명과 다른지 확인해 주세요.');
-        return;
-      }
       let asOfDate = metricsOverviewDateFromFileName(file.name);
       if(!asOfDate){
         const d = new Date(); d.setDate(d.getDate()-1); // 파일명에서 날짜를 못 찾으면 업로드 시점 기준 D-1(전일)로 대체
         asOfDate = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
       }
       const moPeriodKey = asOfDate.slice(0,7);
+      const matchedRows = [];
+      const unmatchedNames = [];
+      parsed.rows.forEach(r=>{
+        const b = branchByNorm[r.normName];
+        if(!b){ unmatchedNames.push(r.branchNameRaw); return; }
+        // 울산점은 2027-01 데이터부터 박귀복 관리자 소속으로 반영한다(그 이전 월은 제외, 파일상 관리자명 무시).
+        if(!branchActiveForPeriod(b, moPeriodKey)) return;
+        matchedRows.push({ branchId:b.id, branchName:b.name, manager: forcedManagerFor(b) || r.manager, m:r.m });
+      });
+      if(matchedRows.length===0){
+        showUploadResult('metricsOverviewUploadMsg', false, '일치하는 지점을 찾지 못했습니다. Gross(CC포함)/구독/고수익 시트의 지점명이 이 사이트에 등록된 지점명과 다른지 확인해 주세요.');
+        return;
+      }
       if(!DB.metricsOverview.byPeriod) DB.metricsOverview.byPeriod = {};
       DB.metricsOverview.byPeriod[moPeriodKey] = { asOfDate, rows: matchedRows, uploadedAt: new Date().toISOString(), uploadedBy: SESSION.name, fileName: file.name };
       saveDB();
@@ -9460,8 +9476,16 @@ function setMoPeriod(period){
 }
 function moDataFor(period){
   const p = period || moEffectivePeriod();
-  return (DB.metricsOverview && DB.metricsOverview.byPeriod && DB.metricsOverview.byPeriod[p])
+  const e = (DB.metricsOverview && DB.metricsOverview.byPeriod && DB.metricsOverview.byPeriod[p])
     || { asOfDate:null, rows:[], uploadedAt:null, uploadedBy:null, fileName:null };
+  // 울산점: 2027-01 이전 월은 제외하고, 이후에는 파일상 관리자명과 무관하게 박귀복으로 표시(이미 저장된 데이터에도 적용).
+  const rows = (e.rows||[]);
+  if(rows.some(r=>r && r.branchName==='울산점')){
+    const fixed = rows.filter(r=>!(r.branchName==='울산점' && p < FORCED_BRANCH_MANAGER['울산점'].from))
+      .map(r=> r.branchName==='울산점' ? Object.assign({}, r, {manager: FORCED_BRANCH_MANAGER['울산점'].manager}) : r);
+    return Object.assign({}, e, {rows: fixed});
+  }
+  return e;
 }
 function subSalesDataFor(period){
   const p = period || moEffectivePeriod();
