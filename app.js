@@ -1575,6 +1575,20 @@ function migrateDB(){
   // 막힌다(수동 일시정지 스위치와 별개로 동작 - 둘 중 하나라도 걸리면 등록 불가).
   if(DB.giftcardWindowStart===undefined) DB.giftcardWindowStart = null;
   if(DB.giftcardWindowEnd===undefined) DB.giftcardWindowEnd = null;
+  // 2026-12: 모바일 상품권 취합을 여러 "항목"(총 사용 가능 금액/운영기간/등록 일시정지가 항목별로 따로)으로
+  // 운영할 수 있게 확장. 기존 단일 설정(예산/운영기간/일시정지)은 고정 id 'gci_default' 항목 하나로 1회 이관하고,
+  // 기존에 등록된 건은 모두 이 항목에 소속시킨다(고정 id라 여러 사람이 동시에 접속해도 중복 생성되지 않음).
+  if(!Array.isArray(DB.giftcardItems)) DB.giftcardItems = [];
+  if(!DB.__giftcardItemsMigrated){
+    if(!DB.giftcardItems.some(i=>i && i.id==='gci_default')){
+      DB.giftcardItems.push({
+        id:'gci_default', name:'모바일 상품권', budgetWon: Number(DB.giftcardBudgetWon)||0,
+        windowStart: DB.giftcardWindowStart||null, windowEnd: DB.giftcardWindowEnd||null, locked: !!DB.giftcardRegistrationLocked
+      });
+    }
+    (DB.giftcardRequests||[]).forEach(r=>{ if(r && !r.itemId) r.itemId = 'gci_default'; });
+    DB.__giftcardItemsMigrated = true;
+  }
   if(!DB.eduSchedules) DB.eduSchedules = { hq: [], inhouse: [], etc: [] };
   if(!DB.eduSchedules.hq) DB.eduSchedules.hq = [];
   if(!DB.eduSchedules.inhouse) DB.eduSchedules.inhouse = [];
@@ -2399,13 +2413,23 @@ function giftcardWindowActive(){
   return true;
 }
 // 등록이 막혀 있으면 그 이유를 안내 문구로 돌려주고(수동 정지가 우선), 등록 가능하면 null을 준다.
-function giftcardRegistrationBlockedReason(){
-  if(DB.giftcardRegistrationLocked) return '관리자가 등록을 일시 정지했습니다.';
-  if(!giftcardWindowActive()){
-    const today = todayStr();
-    if(DB.giftcardWindowStart && today < DB.giftcardWindowStart) return `아직 운영 기간이 아닙니다 (시작일 ${DB.giftcardWindowStart}부터 등록 가능).`;
-    return `운영 기간이 종료되어 등록이 마감되었습니다${DB.giftcardWindowEnd ? ` (종료일 ${DB.giftcardWindowEnd})` : ''}.`;
-  }
+// 2026-12: 항목(DB.giftcardItems)별로 운영기간/일시정지를 따로 관리한다. 항목을 넘기면 그 항목 기준,
+// 안 넘기면 "등록 가능한 항목이 하나라도 있는지"를 본다.
+function giftcardItemBlockedReason(item){
+  if(!item) return '상품권 항목을 선택해 주세요.';
+  if(item.locked) return '관리자가 이 항목의 등록을 일시 정지했습니다.';
+  const today = todayStr();
+  if(item.windowStart && today < item.windowStart) return `아직 운영 기간이 아닙니다 (시작일 ${item.windowStart}부터 등록 가능).`;
+  if(item.windowEnd && today > item.windowEnd) return `운영 기간이 종료되어 등록이 마감되었습니다 (종료일 ${item.windowEnd}).`;
+  return null;
+}
+function giftcardRegistrableItems(){
+  return (DB.giftcardItems||[]).filter(i=>!giftcardItemBlockedReason(i));
+}
+function giftcardRegistrationBlockedReason(itemId){
+  if(itemId) return giftcardItemBlockedReason((DB.giftcardItems||[]).find(i=>i.id===itemId));
+  if((DB.giftcardItems||[]).length===0) return '등록된 상품권 항목이 없습니다. 관리자가 항목을 먼저 추가해야 합니다.';
+  if(giftcardRegistrableItems().length===0) return '현재 등록 가능한 상품권 항목이 없습니다 (일시 정지 또는 운영 기간 확인).';
   return null;
 }
 function updateGiftcardWindow(field, val){
@@ -12306,19 +12330,168 @@ function closeImgLightbox(){
 function canEditGiftcardRequest(r){
   return !!(r && (SESSION.role==='admin' || r.requesterEmpId===SESSION.empId || (!!SESSION.branchId && r.branchId===SESSION.branchId)));
 }
-function giftcardUsedWon(){
-  return DB.giftcardRequests.reduce((s,r)=>s+(Number(r.amountWon)||0),0);
+function gcItemIdOf(r){ return (r && r.itemId) || 'gci_default'; }
+// 화면에 보이는 목록 범위: 지점 권한 범위 + 선택한 상품권 항목 필터
+function gcVisibleScope(){
+  const f = state.gcItemFilter || 'ALL';
+  return collectListScope(DB.giftcardRequests).filter(r=> f==='ALL' || gcItemIdOf(r)===f);
 }
-function updateGiftcardBudget(val){
+function gcItemById(id){ return (DB.giftcardItems||[]).find(i=>i.id===id) || null; }
+function gcItemName(id){ const i = gcItemById(id); return i ? i.name : '(삭제된 항목)'; }
+function giftcardUsedWon(itemId){
+  return DB.giftcardRequests.filter(r=>!itemId || gcItemIdOf(r)===itemId).reduce((s,r)=>s+(Number(r.amountWon)||0),0);
+}
+function giftcardItemStatus(item){
+  const reason = giftcardItemBlockedReason(item);
+  if(!reason) return { text:'운영 중', color:'#1b5e20', bg:'#e8f5e9' };
+  if(item.locked) return { text:'일시 정지', color:'#b3261e', bg:'#fdecea' };
+  if(item.windowStart && todayStr() < item.windowStart) return { text:'운영 예정', color:'#8a6d00', bg:'#fff4d6' };
+  return { text:'기간 종료', color:'#555', bg:'#eee' };
+}
+function giftcardItemWindowLabel(i){
+  if(!i.windowStart && !i.windowEnd) return '상시';
+  return `${i.windowStart||''} ~ ${i.windowEnd||''}`;
+}
+// ---- 모바일 상품권 항목 관리(관리자) ----
+function toggleGiftcardItemAdminOpen(){
+  state.gciOpen = !state.gciOpen;
+  renderTab('collectGiftcard');
+}
+function setGiftcardItemFilter(id){
+  state.gcItemFilter = id || 'ALL';
+  state.gcSelectedIds = new Set();
+  renderTab('collectGiftcard');
+}
+function addGiftcardItem(){
   if(SESSION.role!=='admin') return;
-  DB.giftcardBudgetWon = Math.max(0, Number(val)||0);
+  const name = document.getElementById('gciNewName').value.trim();
+  const budget = Number(document.getElementById('gciNewBudget').value)||0;
+  const windowStart = document.getElementById('gciNewStart').value || null;
+  const windowEnd = document.getElementById('gciNewEnd').value || null;
+  if(!name){ alert('항목명을 입력해 주세요.'); return; }
+  if(windowStart && windowEnd && windowStart > windowEnd){ alert('운영 종료일은 시작일보다 빠를 수 없습니다.'); return; }
+  if(!DB.giftcardItems) DB.giftcardItems = [];
+  if(DB.giftcardItems.some(i=>i.name===name)){ alert('이미 등록된 항목명입니다. 다른 이름을 입력해 주세요.'); return; }
+  DB.giftcardItems.push({ id:'gci_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name, budgetWon:Math.max(0,budget), windowStart, windowEnd, locked:false });
+  saveDB();
+  logActivity('update', `${SESSION.name}님(관리자)이 [모바일 상품권] 항목 "${name}"을 추가했습니다`);
+  renderTab('collectGiftcard');
+}
+function startEditGiftcardItem(id){
+  if(SESSION.role!=='admin') return;
+  state.gciEditId = id; state.gciOpen = true;
+  renderTab('collectGiftcard');
+}
+function cancelEditGiftcardItem(){
+  state.gciEditId = null;
+  renderTab('collectGiftcard');
+}
+function saveEditGiftcardItem(id){
+  if(SESSION.role!=='admin') return;
+  const item = gcItemById(id);
+  if(!item) return;
+  const name = document.getElementById(`gcie_${id}_name`).value.trim();
+  const budget = Number(document.getElementById(`gcie_${id}_budget`).value)||0;
+  const windowStart = document.getElementById(`gcie_${id}_start`).value || null;
+  const windowEnd = document.getElementById(`gcie_${id}_end`).value || null;
+  const locked = document.getElementById(`gcie_${id}_locked`).checked;
+  if(!name){ alert('항목명을 입력해 주세요.'); return; }
+  if(windowStart && windowEnd && windowStart > windowEnd){ alert('운영 종료일은 시작일보다 빠를 수 없습니다.'); return; }
+  if(DB.giftcardItems.some(i=>i.id!==id && i.name===name)){ alert('이미 등록된 항목명입니다. 다른 이름을 입력해 주세요.'); return; }
+  item.name = name; item.budgetWon = Math.max(0,budget); item.windowStart = windowStart; item.windowEnd = windowEnd; item.locked = locked;
+  state.gciEditId = null;
+  saveDB();
+  logActivity('update', `${SESSION.name}님(관리자)이 [모바일 상품권] 항목 "${name}"을 수정했습니다`);
+  renderTab('collectGiftcard');
+}
+function toggleGiftcardItemLock(id, checked){
+  if(SESSION.role!=='admin') return;
+  const item = gcItemById(id);
+  if(!item) return;
+  item.locked = !!checked;
+  saveDB();
+  logActivity('update', `${SESSION.name}님(관리자)이 [모바일 상품권] "${item.name}" 등록 ${item.locked?'일시 정지를 설정':'정지를 해제'}했습니다`);
+  renderTab('collectGiftcard');
+}
+function deleteGiftcardItem(id){
+  if(SESSION.role!=='admin') return;
+  const item = gcItemById(id);
+  if(!item) return;
+  const cnt = DB.giftcardRequests.filter(r=>gcItemIdOf(r)===id).length;
+  if(cnt>0){ alert(`"${item.name}" 항목에는 이미 등록된 건이 ${cnt}건 있어 삭제할 수 없습니다.\n더 이상 쓰지 않으려면 "수정"에서 등록 일시 정지를 켜거나 운영 종료일을 지정해 주세요.`); return; }
+  if(!confirm(`"${item.name}" 항목을 삭제하시겠습니까?`)) return;
+  DB.giftcardItems = DB.giftcardItems.filter(i=>i.id!==id);
+  if(state.gcItemFilter===id) state.gcItemFilter = 'ALL';
   saveDB();
   renderTab('collectGiftcard');
+}
+function renderGiftcardItemPanel(){
+  const items = DB.giftcardItems || [];
+  const isAdmin = SESSION.role==='admin';
+  const editId = state.gciEditId;
+  const rows = items.map(i=>{
+    const usedRaw = giftcardUsedWon(i.id);
+    const budget = i.budgetWon||0;
+    const used = Math.min(usedRaw, budget);
+    const remain = Math.max(budget - usedRaw, 0);
+    const st = giftcardItemStatus(i);
+    if(isAdmin && editId===i.id){
+      return `
+    <tr>
+      <td><input id="gcie_${i.id}_name" value="${escapeHtml(i.name)}" style="width:170px"></td>
+      <td><input id="gcie_${i.id}_budget" type="number" min="0" value="${budget}" style="width:120px"></td>
+      <td class="muted">${fmtWon(used)}</td>
+      <td class="muted">${fmtWon(remain)}</td>
+      <td style="white-space:nowrap;"><input id="gcie_${i.id}_start" type="date" value="${i.windowStart||''}" style="width:130px"> ~ <input id="gcie_${i.id}_end" type="date" value="${i.windowEnd||''}" style="width:130px"></td>
+      <td><label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;"><input id="gcie_${i.id}_locked" type="checkbox" ${i.locked?'checked':''}> 등록 일시 정지</label></td>
+      <td style="white-space:nowrap;"><button class="btn btn-sm btn-primary" onclick="saveEditGiftcardItem('${i.id}')">저장</button> <button class="btn btn-sm" onclick="cancelEditGiftcardItem()">취소</button></td>
+    </tr>`;
+    }
+    return `
+    <tr>
+      <td><b>${escapeHtml(i.name)}</b></td>
+      <td>${fmtWon(budget)}</td>
+      <td>${fmtWon(used)}</td>
+      <td style="color:var(--primary);font-weight:700;">${fmtWon(remain)}</td>
+      <td class="muted">${giftcardItemWindowLabel(i)}</td>
+      <td><span style="font-size:11px;padding:2px 8px;border-radius:6px;background:${st.bg};color:${st.color};">${st.text}</span>${usedRaw>budget && budget>0 ? ' <span style="font-size:11px;color:var(--bad);font-weight:600;">⚠ 한도 초과</span>' : ''}</td>
+      <td style="white-space:nowrap;">${isAdmin ? `<button class="btn btn-sm" onclick="startEditGiftcardItem('${i.id}')">수정</button> <button class="btn btn-sm" onclick="deleteGiftcardItem('${i.id}')">삭제</button>` : ''}</td>
+    </tr>`;
+  }).join('') || `<tr><td colspan="7" class="muted">등록된 상품권 항목이 없습니다.${isAdmin ? ' 아래에서 항목을 추가해 주세요.' : ''}</td></tr>`;
+  const isOpen = isAdmin && (!!editId || !!state.gciOpen);
+  return `
+    <div class="card" style="margin-bottom:16px;">
+      <h3 style="margin:0 0 8px;display:flex;align-items:center;gap:6px;"><i class="ti ti-ticket" aria-hidden="true"></i> 상품권 항목별 현황 <span class="muted" style="font-weight:400;font-size:12px;">(${items.length}개)</span></h3>
+      <div class="table-scroll">
+      <table>
+        <thead><tr><th>항목</th><th>총 사용 가능 금액</th><th>사용 금액</th><th>잔여 금액</th><th>운영기간</th><th>상태</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      </div>
+      <div class="small-note" style="margin-top:6px;">건이 등록될 때마다 해당 항목의 사용 금액에 반영되어 잔여 금액이 차감됩니다. 사용·잔여 금액은 항목별 총 사용 가능 금액 한도 안에서만 표시됩니다.</div>
+      ${isAdmin ? `
+      <div style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--border);">
+        <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer;" onclick="toggleGiftcardItemAdminOpen()">
+          <div class="small-note" style="font-weight:700;margin:0;"><i class="ti ti-settings" aria-hidden="true"></i> 항목 추가 (관리자 전용)</div>
+          <i class="ti ti-chevron-${isOpen?'up':'down'}" aria-hidden="true"></i>
+        </div>
+        ${isOpen ? `
+        <div class="small-note" style="margin:8px 0;">여기서 추가한 항목이 "새 건 등록"의 상품권 항목 선택지에 바로 나타납니다. 항목마다 총 사용 가능 금액·운영기간·등록 일시 정지를 따로 설정합니다. 운영기간을 지정하면 기간이 지난 뒤 자동으로 등록이 마감됩니다(비워두면 상시 운영). 이미 등록된 건이 있는 항목은 삭제할 수 없고, 일시 정지/운영 종료일로 마감해 주세요.</div>
+        <div class="form-row" style="align-items:flex-end;">
+          <div class="field"><label>항목명</label><input id="gciNewName" placeholder="예: 11월 신제품 프로모션 상품권" style="width:230px"></div>
+          <div class="field"><label>총 사용 가능 금액(원)</label><input id="gciNewBudget" type="number" min="0" placeholder="예: 1500000" style="width:150px"></div>
+          <div class="field"><label>운영 시작일 (선택)</label><input id="gciNewStart" type="date" style="width:150px"></div>
+          <div class="field"><label>운영 종료일 (선택)</label><input id="gciNewEnd" type="date" style="width:150px"></div>
+          <button class="btn btn-primary" onclick="addGiftcardItem()">항목 추가</button>
+        </div>` : ''}
+      </div>` : ''}
+    </div>`;
 }
 function renderCollectGiftcard(){
   if(!state.gcSelectedIds) state.gcSelectedIds = new Set();
   const myBranch = collectScopeBranch();
-  const scoped = collectListScope(DB.giftcardRequests);
+  if(!state.gcItemFilter || (state.gcItemFilter!=='ALL' && !gcItemById(state.gcItemFilter))) state.gcItemFilter = 'ALL';
+  const scoped = gcVisibleScope();
   const sorted = [...scoped].sort((a,b)=>b.createdAt.localeCompare(a.createdAt));
   const budget = DB.giftcardBudgetWon || 0;
   // 2026-08-27 수정: 예전에는 사용 금액(usedRaw)이 총 사용 가능 금액을 넘어도 그대로,
@@ -12333,7 +12506,7 @@ function renderCollectGiftcard(){
   const gcAllSelected = sorted.length>0 && sorted.every(r=>state.gcSelectedIds.has(r.id));
   const { items: gcItems, barHtml: gcSearchBarHtml, pagerHtml: gcPagerHtml } = applyBoardSearchAndPaging(
     'gc', 'collectGiftcard', sorted,
-    r => `${branchName(r.branchId)} ${r.orderNo||''} ${r.model||''} ${r.saleType||''} ${r.customerName||''} ${r.phone||''} ${r.requesterName||''}`,
+    r => `${branchName(r.branchId)} ${gcItemName(gcItemIdOf(r))} ${r.orderNo||''} ${r.model||''} ${r.saleType||''} ${r.customerName||''} ${r.phone||''} ${r.requesterName||''}`,
     '지점명, 모델명, 고객명, 연락처로 검색'
   );
   // 표 컬럼이 많아 가로 스크롤이 길어지므로, 체크박스+지점명 두 컬럼만은 스크롤해도 항상
@@ -12348,6 +12521,7 @@ function renderCollectGiftcard(){
     <tr>
       ${SESSION.role==='admin' ? `<td style="${gcCkColStyle}"></td>` : ''}
       <td style="${gcBranchColStyle}"><select id="gceBranch_${r.id}" style="width:120px">${branchOptionsHtml(r.branchId)}</select></td>
+      <td><select id="gceItem_${r.id}" style="width:150px">${(DB.giftcardItems||[]).map(i=>`<option value="${i.id}" ${i.id===gcItemIdOf(r)?'selected':''}>${escapeHtml(i.name)}</option>`).join('')}</select></td>
       <td><select id="gceTransferBranch_${r.id}" style="width:120px"><option value="NONE" ${(r.transferBranchId==='NONE'||!r.transferBranchId)?'selected':''}>해당없음</option>${branchOptionsHtml(r.transferBranchId)}</select></td>
       <td><input id="gceOrderNo_${r.id}" value="${escapeHtml(r.orderNo||'')}" style="width:110px"></td>
       <td><input id="gceModel_${r.id}" value="${escapeHtml(r.model||'')}" style="width:130px"></td>
@@ -12375,6 +12549,7 @@ function renderCollectGiftcard(){
     <tr>
       ${SESSION.role==='admin' ? `<td style="${gcCkColStyle}"><input type="checkbox" ${state.gcSelectedIds.has(r.id)?'checked':''} onchange="toggleGiftcardSelect('${r.id}', this.checked)"></td>` : ''}
       <td style="${gcBranchColStyle}">${branchName(r.branchId)}</td>
+      <td style="white-space:nowrap;">${escapeHtml(gcItemName(gcItemIdOf(r)))}</td>
       <td>${r.transferBranchId==='NONE'||!r.transferBranchId ? '해당없음' : branchName(r.transferBranchId)}</td>
       <td class="muted">${r.orderNo||'-'}</td>
       <td>${r.model}</td>
@@ -12389,7 +12564,7 @@ function renderCollectGiftcard(){
       <td class="muted" style="font-size:12px;white-space:nowrap;">${fmtDateTime(r.createdAt)}</td>
       <td class="act-col" style="white-space:nowrap;">${canEdit ? `<button class="btn btn-sm" onclick="startEditGiftcardRequest('${r.id}')">수정</button> <button class="btn btn-sm" onclick="deleteGiftcardRequest('${r.id}')">삭제</button>` : ''}</td>
     </tr>`;
-  }).join('') || `<tr><td colspan="${SESSION.role==='admin'?15:14}" class="muted">등록된 내역이 없습니다.</td></tr>`;
+  }).join('') || `<tr><td colspan="${SESSION.role==='admin'?16:15}" class="muted">등록된 내역이 없습니다.</td></tr>`;
 
   return `
     <div class="page-title">모바일 상품권 취합</div>
@@ -12399,55 +12574,26 @@ function renderCollectGiftcard(){
 
     ${collectBranchPills('collectGiftcard')}
 
-    <div class="card" style="margin-bottom:16px;">
-      <h3>총 사용 가능 금액</h3>
-      <div class="form-row" style="align-items:flex-end;">
-        <div class="field">
-          <label>총 사용 가능 금액${SESSION.role==='admin' ? ' (관리자 설정)' : ''}</label>
-          ${SESSION.role==='admin'
-            ? `<input type="number" value="${budget}" style="width:160px" onchange="updateGiftcardBudget(this.value)">`
-            : `<div style="font-weight:700;font-size:15px;">${fmtWon(budget)}</div>`}
-        </div>
-        <div class="field">
-          <label>사용 금액</label>
-          <div style="font-weight:700;font-size:15px;">${fmtWon(used)}</div>
-        </div>
-        <div class="field">
-          <label>잔여 금액</label>
-          <div style="font-weight:700;font-size:15px;color:${remain<0?'var(--bad)':'var(--primary)'}">${fmtWon(remain)}</div>
-        </div>
-      </div>
-      <div class="small-note">건이 등록될 때마다 사용 금액에 반영되어 잔여 금액이 실시간으로 차감됩니다. 사용 금액·잔여 금액은 총 사용 가능 금액 한도 안에서만 표시됩니다.</div>
-      ${overBudget ? `<div class="small-note" style="background:#fdecec;color:var(--bad);border:1px solid var(--bad);border-radius:8px;padding:8px 10px;margin-top:6px;font-weight:600;">⚠ 실제 등록된 금액 합계는 ${fmtWon(usedRaw)}로 총 사용 가능 금액을 초과했습니다. 총 사용 가능 금액을 올리거나 건을 확인해 주세요.</div>` : ''}
-      ${SESSION.role==='admin' ? `
-      <div style="margin-top:14px;padding-top:14px;border-top:1px dashed var(--border);">
-        <div class="small-note" style="font-weight:700;margin-bottom:10px;">등록 설정 (관리자 전용)</div>
-        <label style="display:flex;align-items:center;gap:10px;cursor:pointer;margin-bottom:12px;">
-          <span class="toggle-switch">
-            <input type="checkbox" ${DB.giftcardRegistrationLocked ? 'checked' : ''} onchange="toggleGiftcardLockSetting(this.checked)">
-            <span class="slider"></span>
-          </span>
-          <span style="font-size:13.5px;">등록 일시 정지 ${DB.giftcardRegistrationLocked ? '(사용 중 - 매니저 등록이 막혀 있습니다)' : '(사용 안 함)'}</span>
-        </label>
-        <div class="form-row" style="align-items:flex-end;">
-          <div class="field">
-            <label>운영 시작일</label>
-            <input type="date" value="${DB.giftcardWindowStart||''}" onchange="updateGiftcardWindow('start', this.value)" style="width:160px">
-          </div>
-          <div class="field">
-            <label>운영 종료일</label>
-            <input type="date" value="${DB.giftcardWindowEnd||''}" onchange="updateGiftcardWindow('end', this.value)" style="width:160px">
-          </div>
-          <div class="small-note" style="margin-bottom:6px;">비워두면 기간 제한 없이 상시 등록 가능합니다.</div>
-        </div>
-      </div>` : ''}
-    </div>
+    ${renderGiftcardItemPanel()}
+
+    ${(DB.giftcardItems||[]).length>1 ? `<div style="margin-bottom:12px;">
+      <span class="branch-pill ${(state.gcItemFilter||'ALL')==='ALL'?'active':''}" onclick="setGiftcardItemFilter('ALL')">전체 항목</span>
+      ${(DB.giftcardItems||[]).map(i=>`<span class="branch-pill ${state.gcItemFilter===i.id?'active':''}" onclick="setGiftcardItemFilter('${i.id}')">${escapeHtml(i.name)}</span>`).join('')}
+    </div>` : ''}
 
     <div style="margin-bottom:14px;">
       ${boardWriteButtonHtml('gcWrite', '새 건 등록하기')}
     </div>
     ${boardWriteModalHtml('gcWrite', '새 건 등록', `
       ${giftcardRegistrationBlockedReason() ? `<div class="small-note" style="background:#fdecec;color:var(--bad);border:1px solid var(--bad);border-radius:8px;padding:10px 12px;margin-bottom:14px;font-weight:600;">⛔ ${giftcardRegistrationBlockedReason()}</div>` : ''}
+      <div class="form-row">
+        <div class="field" style="flex:1;min-width:260px;">
+          <label>상품권 항목 <span style="color:var(--bad);">*필수</span></label>
+          <select id="gcItem" style="width:100%;max-width:420px;">
+            ${(()=>{ const ok = giftcardRegistrableItems(); const pre = (state.gcItemFilter && ok.some(i=>i.id===state.gcItemFilter)) ? state.gcItemFilter : (ok.length===1 ? ok[0].id : ''); return `<option value="">항목을 선택해 주세요</option>` + ok.map(i=>`<option value="${i.id}" ${i.id===pre?'selected':''}>${escapeHtml(i.name)}</option>`).join(''); })()}
+          </select>
+        </div>
+      </div>
       <div class="form-row">
         <div class="field">
           <label>고객명</label>
@@ -12520,7 +12666,7 @@ function renderCollectGiftcard(){
     <div class="card">
       <div class="table-scroll">
       <table>
-        <thead><tr>${SESSION.role==='admin' ? `<th style="width:26px;${gcCkColStyle}"><input type="checkbox" ${gcAllSelected?'checked':''} onchange="toggleGiftcardSelectAll(this.checked)" title="전체 선택"></th>` : ''}<th style="${gcBranchColStyle}">지점명</th><th>이관지점</th><th>주문번호</th><th>모델명</th><th>판매 유형</th><th>사용금액</th><th>판매일자</th><th>배송일자</th><th>고객명</th><th>연락처</th><th>영수증</th><th>등록자</th><th>등록일시</th><th class="act-col"></th></tr></thead>
+        <thead><tr>${SESSION.role==='admin' ? `<th style="width:26px;${gcCkColStyle}"><input type="checkbox" ${gcAllSelected?'checked':''} onchange="toggleGiftcardSelectAll(this.checked)" title="전체 선택"></th>` : ''}<th style="${gcBranchColStyle}">지점명</th><th>항목</th><th>이관지점</th><th>주문번호</th><th>모델명</th><th>판매 유형</th><th>사용금액</th><th>판매일자</th><th>배송일자</th><th>고객명</th><th>연락처</th><th>영수증</th><th>등록자</th><th>등록일시</th><th class="act-col"></th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
       </div>
@@ -12602,7 +12748,9 @@ function applyModelAutocomplete(inputId, hintId, model){
   closeModelHint(hintId);
 }
 function submitGiftcardRequest(){
-  const blockedReason = giftcardRegistrationBlockedReason();
+  const itemId = (document.getElementById('gcItem')||{}).value || '';
+  if(!itemId){ alert('상품권 항목을 선택해 주세요.'); return; }
+  const blockedReason = giftcardRegistrationBlockedReason(itemId);
   if(blockedReason){ alert(blockedReason); return; }
   const branchId = document.getElementById('gcBranch').value;
   const transferBranchId = document.getElementById('gcTransferBranch').value;
@@ -12623,7 +12771,7 @@ function submitGiftcardRequest(){
   function finalize(receipts){
     DB.giftcardRequests.push({
       id: 'gc_' + Date.now() + '_' + Math.random().toString(36).slice(2,7),
-      branchId, transferBranchId, orderNo, model, saleType, amountWon, saleDate, deliveryDate,
+      itemId, branchId, transferBranchId, orderNo, model, saleType, amountWon, saleDate, deliveryDate,
       customerName, phone, receipts: receipts||[],
       requesterEmpId: SESSION.empId, requesterName: SESSION.name, createdAt: new Date().toISOString()
     });
@@ -12664,7 +12812,7 @@ function deleteGiftcardRequest(id){
 // 다른 건들은 그대로 유지되고, 선택한 건만 지워진다.
 function toggleGiftcardSelectAll(checked){
   if(!state.gcSelectedIds) state.gcSelectedIds = new Set();
-  const scoped = collectListScope(DB.giftcardRequests);
+  const scoped = gcVisibleScope();
   if(checked) scoped.forEach(r=>state.gcSelectedIds.add(r.id));
   else scoped.forEach(r=>state.gcSelectedIds.delete(r.id));
   renderTab('collectGiftcard');
@@ -12717,6 +12865,8 @@ function saveEditGiftcardRequest(id){
 
   function finalize(newReceipts){
     r.branchId = document.getElementById('gceBranch_'+id).value;
+    const itemSel = document.getElementById('gceItem_'+id);
+    if(itemSel && itemSel.value) r.itemId = itemSel.value;
     r.transferBranchId = document.getElementById('gceTransferBranch_'+id).value;
     r.orderNo = orderNo;
     r.model = model;
